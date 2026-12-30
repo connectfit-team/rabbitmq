@@ -32,10 +32,13 @@ var (
 // Client is a reliable wrapper around an AMQP connection which automatically recover
 // from connection errors.
 type Client struct {
-	config             ClientConfig
-	logger             *slog.Logger
-	connection         *amqp.Connection
-	channel            *amqp.Channel
+	config     ClientConfig
+	logger     *slog.Logger
+	connection *amqp.Connection
+	channel    *amqp.Channel
+	// 채널 하나에 선언·바인딩·소비 시작 같은 요청을 동시에 보내면 서버의 답이 섞여
+	// 503(unexpected command received) 으로 연결이 끊긴다. 그런 요청은 이 락을 잡고 보낸다.
+	channelMu          sync.Mutex
 	isReady            atomic.Bool
 	notifyConnClose    chan *amqp.Error
 	notifyChanClose    chan *amqp.Error
@@ -286,6 +289,7 @@ func (c *Client) Consume(ctx context.Context, consumerName, queueName string, op
 				"queue_name", queueName,
 			)
 
+			c.channelMu.Lock()
 			msgs, err := c.channel.Consume(
 				queueName,
 				consumerName,
@@ -295,6 +299,7 @@ func (c *Client) Consume(ctx context.Context, consumerName, queueName string, op
 				consumerCfg.IsNoWait,
 				consumerCfg.Arguments,
 			)
+			c.channelMu.Unlock()
 			if err != nil {
 				c.logger.Error("Failed to start the consumer", "error", err,
 					"queue_name", queueName,
@@ -319,7 +324,9 @@ func (c *Client) Consume(ctx context.Context, consumerName, queueName string, op
 					if !done {
 						c.logger.Info("Canceling the delivery...")
 
+						c.channelMu.Lock()
 						err := c.channel.Cancel(consumerName, consumerCfg.IsNoWait)
+						c.channelMu.Unlock()
 						if err != nil {
 							c.logger.Error("Failed to cancel the delivery", "error", err,
 								"consumer_name", consumerName,
@@ -414,6 +421,8 @@ func (c *Client) ExchangeDeclare(name string, opts ...ExchangeOption) error {
 		opt(&exchangeCfg)
 	}
 
+	c.channelMu.Lock()
+	defer c.channelMu.Unlock()
 	return c.channel.ExchangeDeclare(
 		name,
 		exchangeCfg.Type.String(),
@@ -438,6 +447,8 @@ func (c *Client) QueueDeclare(name string, opts ...QueueOption) (amqp.Queue, err
 		opt(&queueCfg)
 	}
 
+	c.channelMu.Lock()
+	defer c.channelMu.Unlock()
 	return c.channel.QueueDeclare(
 		name,
 		queueCfg.IsDurable,
@@ -454,6 +465,8 @@ func (c *Client) QueueBind(queue, exchange, routingKey string) error {
 		return ErrNotConnected
 	}
 
+	c.channelMu.Lock()
+	defer c.channelMu.Unlock()
 	return c.channel.QueueBind(queue, routingKey, exchange, false, nil)
 }
 
@@ -465,6 +478,9 @@ func (c *Client) Close() error {
 	// Cancel the context of the background connection handler.
 	c.cancel()
 	c.wg.Wait()
+
+	c.channelMu.Lock()
+	defer c.channelMu.Unlock()
 
 	if !c.channel.IsClosed() {
 		err := c.channel.Close()
@@ -498,6 +514,9 @@ func (c *Client) setConnection(connection *amqp.Connection) {
 }
 
 func (c *Client) setChannel(channel *amqp.Channel) error {
+	c.channelMu.Lock()
+	defer c.channelMu.Unlock()
+
 	c.channel = channel
 
 	if err := c.channel.Qos(
